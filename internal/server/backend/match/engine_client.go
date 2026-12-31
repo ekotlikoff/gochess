@@ -10,12 +10,13 @@ import (
 
 	pb "github.com/ekotlikoff/gochess/api"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func (matchingServer *MatchingServer) createEngineClient(
 	engineAddr string, engineConnTimeout time.Duration) {
 	var opts []grpc.DialOption
-	opts = append(opts, grpc.WithInsecure())
+	opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	opts = append(opts, grpc.WithBlock())
 	ctx, cancel := context.WithTimeout(context.Background(), engineConnTimeout)
 	defer cancel()
@@ -34,7 +35,8 @@ func (matchingServer *MatchingServer) createEngineClient(
 func (matchingServer *MatchingServer) engineSession(botPlayer *Player) {
 	stream, err := matchingServer.engineClient.Game(context.Background())
 	if err != nil {
-		log.Println("FATAL: Failed to instantiate GRPC conn to engine")
+		log.Println("FATAL: Failed to instantiate GRPC conn to engine:", err)
+		return
 	}
 	err = botPlayer.WaitForMatchStart()
 	if err != nil {
@@ -58,7 +60,6 @@ func (matchingServer *MatchingServer) engineSession(botPlayer *Player) {
 	}
 	if err := stream.Send(&gameStartMsg); err != nil {
 		log.Printf("FATAL: Failed to send gameStartMsg to bot: %v", err)
-		// TODO resign in this case?
 		return
 	}
 	gameOver := botPlayer.match.gameOverChan
@@ -68,11 +69,13 @@ func (matchingServer *MatchingServer) engineSession(botPlayer *Player) {
 		select {
 		case move := <-botPlayer.OpponentPlayedMove:
 			moveMsg := moveToPB(move)
-			stream.Send(&moveMsg)
+			if err := stream.Send(&moveMsg); err != nil {
+				log.Printf("Failed to send move to engine: %v", err)
+			}
 		case <-botPlayer.ResponseChanAsync:
 			// Do nothing.
 		case <-gameOver:
-			stream.CloseSend()
+			_ = stream.CloseSend()
 			<-waitc
 			botPlayer.WaitForMatchOver()
 			botPlayer.Reset()
@@ -102,7 +105,12 @@ func engineReceiveLoop(
 			close(waitc)
 			return
 		}
-		botMove := pbToMove(in.GetChessMove())
+		chessMove := in.GetChessMove()
+		if chessMove == nil || chessMove.OriginalPosition == nil || chessMove.NewPosition == nil {
+			log.Println("Ignoring malformed chess move message from engine")
+			continue
+		}
+		botMove := pbToMove(chessMove)
 		botPlayer.requestChanSync <- botMove
 		if !(<-botPlayer.ResponseChanSync).MoveSuccess {
 			promoteTo := model.Queen
@@ -158,3 +166,4 @@ func pbToMove(msg *pb.ChessMove) model.MoveRequest {
 		},
 	}
 }
+
