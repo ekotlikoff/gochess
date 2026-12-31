@@ -10,6 +10,8 @@ import (
 	matchserver "github.com/ekotlikoff/gochess/internal/server/backend/match"
 )
 
+const maxSessionEntries = 10000
+
 type item struct {
 	value      *matchserver.Player
 	lastAccess int64
@@ -25,8 +27,9 @@ type TTLMap struct {
 func NewTTLMap(ln int, maxTTL int, gcFrequencySecs int) (m *TTLMap) {
 	m = &TTLMap{m: make(map[string]*item, ln)}
 	go func() {
-		gcFrequency := time.Tick(time.Second * time.Duration(gcFrequencySecs))
-		for now := range gcFrequency {
+		ticker := time.NewTicker(time.Second * time.Duration(gcFrequencySecs))
+		defer ticker.Stop()
+		for now := range ticker.C {
 			m.l.Lock()
 			for k, v := range m.m {
 				if now.Unix()-v.lastAccess > int64(maxTTL) {
@@ -50,13 +53,16 @@ func (m *TTLMap) Len() int {
 func (m *TTLMap) Put(k string, v *matchserver.Player) error {
 	m.l.Lock()
 	defer m.l.Unlock()
+	if len(m.m) >= maxSessionEntries {
+		return errors.New("session cache capacity reached")
+	}
 	_, ok := m.m[k]
 	if !ok {
 		it := &item{value: v}
 		it.lastAccess = time.Now().Unix()
 		m.m[k] = it
 	} else {
-		return errors.New("failed to put key: " + k + ", value: " + v.Name())
+		return errors.New("session key already exists")
 	}
 	return nil
 }

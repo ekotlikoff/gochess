@@ -18,14 +18,17 @@ import (
 var upgrader = websocket.Upgrader{} // use default options
 
 const (
-	// Time allowed to write a message to the peer. TODO use this for write deadline as per gorilla ws examples.
-	//writeWait = 10 * time.Second
+	// Time allowed to write a message to the peer.
+	writeWait = 10 * time.Second
 
 	// Time allowed to read the next pong message from the peer.
 	pongWait = 5 * time.Second
 
 	// Send pings to peer with this period. Must be less than pongWait.
 	pingPeriod = (pongWait * 7) / 10
+
+	// Maximum WebSocket frame payload size accepted from clients.
+	maxWSMessageBytes = 64 * 1024
 )
 
 // WSBackend handles websocket connections
@@ -43,8 +46,18 @@ func (backend *WSBackend) Serve() {
 	}
 	mux := http.NewServeMux()
 	mux.Handle(bp+"/ws", makeWebsocketHandler(backend.MatchServer))
-	log.Println("WebsocketServer listening on port", backend.Port, "...")
-	http.ListenAndServe(":"+strconv.Itoa(backend.Port), mux)
+	addr := "127.0.0.1:" + strconv.Itoa(backend.Port)
+	log.Println("WebsocketServer listening on", addr, "...")
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("WebsocketServer error: %v", err)
+	}
 }
 
 func makeWebsocketHandler(matchServer *matchserver.MatchingServer,
@@ -61,9 +74,9 @@ func makeWebsocketHandler(matchServer *matchserver.MatchingServer,
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			log.Println("Upgrade error:", err)
-			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		c.SetReadLimit(maxWSMessageBytes)
 		defer c.Close()
 		waitc := make(chan struct{})
 		player.ClientConnectToPlayer()
@@ -117,6 +130,7 @@ func writeLoop(c *websocket.Conn, player *matchserver.Player,
 			}
 		case <-ticker.C:
 			getResSpan.LogFields(opentracinglog.String("resType", "ping"))
+			_ = c.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.WriteMessage(websocket.PingMessage, nil); err != nil {
 				log.Println("FATAL Write PingMessage error:", err)
 				getResSpan.Finish()
@@ -127,6 +141,7 @@ func writeLoop(c *websocket.Conn, player *matchserver.Player,
 		}
 		getResSpan.LogFields(opentracinglog.String("resType", resType))
 		getResSpan.Finish()
+		_ = c.SetWriteDeadline(time.Now().Add(writeWait))
 		err := c.WriteJSON(response)
 		if err != nil {
 			log.Println("Write error:", err)

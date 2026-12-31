@@ -4,14 +4,18 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	model "github.com/ekotlikoff/gochess/internal/model"
 	matchserver "github.com/ekotlikoff/gochess/internal/server/backend/match"
@@ -25,6 +29,8 @@ const (
 	acceptableRequestPeriodMS   = 100
 	maxBurstOfRequests          = 10
 	maxTimeToWaitForRateLimiter = 2 * time.Second
+	maxSessionBodyBytes         = 4096
+	maxUsernameLen              = 64
 )
 
 var (
@@ -115,36 +121,56 @@ func (gw *Gateway) Serve() {
 	setupRateLimiter(cleanupChan)
 	httpBackendProxy := httputil.NewSingleHostReverseProxy(gw.HTTPBackend)
 	wsBackendProxy := httputil.NewSingleHostReverseProxy(gw.WSBackend)
-	wsBackendProxy.ModifyResponse = func(res *http.Response) error {
-		gatewayResponseMetric.WithLabelValues(
-			res.Request.URL.Path, res.Request.Method, res.Status).Inc()
-		return nil
-	}
-	mux := http.NewServeMux()
 	bp := gw.BasePath
 	if len(bp) > 0 && (bp[len(bp)-1:] == "/" || bp[0:1] != "/") {
 		panic("Invalid gateway base path")
 	}
-	middleware := func(handler http.Handler) http.HandlerFunc {
-		return prometheusMiddleware(rateLimiterMiddleware(handler))
+	wsBackendProxy.ModifyResponse = func(res *http.Response) error {
+		gatewayResponseMetric.WithLabelValues(
+			bp+"/ws", res.Request.Method, res.Status).Inc()
+		return nil
 	}
-	mux.Handle(bp+"/", middleware(http.HandlerFunc(gw.handleWebRoot)))
-	mux.Handle(bp+"/gochessclient.wasm", middleware(http.HandlerFunc(
+
+	staticFS, err := fs.Sub(webStaticFS, "static")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fileServer := http.FileServer(http.FS(staticFS))
+	if bp != "" {
+		fileServer = http.StripPrefix(bp, fileServer)
+	}
+
+	mux := http.NewServeMux()
+	middleware := func(routeLabel string, handler http.Handler) http.HandlerFunc {
+		return prometheusMiddleware(routeLabel, rateLimiterMiddleware(handler))
+	}
+	mux.Handle(bp+"/", middleware(bp+"/", fileServer))
+	mux.Handle(bp+"/gochessclient.wasm", middleware(bp+"/gochessclient.wasm", http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFile(w, r, os.Getenv("HOME")+"/bin/gochessclient.wasm")
+			http.ServeFile(w, r, filepath.Join(os.Getenv("HOME"), "bin", "gochessclient.wasm"))
 		})))
-	mux.Handle(bp+"/session", middleware(http.HandlerFunc(Session)))
+	mux.Handle(bp+"/session", middleware(bp+"/session", http.HandlerFunc(Session)))
 	// HTTP backend proxying
-	mux.Handle(bp+"/http/match", middleware(httpBackendProxy))
-	mux.Handle(bp+"/http/sync", middleware(httpBackendProxy))
-	mux.Handle(bp+"/http/async", middleware(httpBackendProxy))
+	mux.Handle(bp+"/http/match", middleware(bp+"/http/match", httpBackendProxy))
+	mux.Handle(bp+"/http/sync", middleware(bp+"/http/sync", httpBackendProxy))
+	mux.Handle(bp+"/http/async", middleware(bp+"/http/async", httpBackendProxy))
 	// Websocket backend proxying
 	mux.Handle(bp+"/ws", wsBackendProxy)
 	// Prometheus metrics endpoint
-	mux.Handle(bp+"/metrics", middleware(
-		promhttp.Handler()))
-	log.Println("Gateway server listening on port", gw.Port, "...")
-	http.ListenAndServe(":"+strconv.Itoa(gw.Port), mux)
+	mux.Handle(bp+"/metrics", middleware(bp+"/metrics", promhttp.Handler()))
+
+	addr := "127.0.0.1:" + strconv.Itoa(gw.Port)
+	log.Println("Gateway server listening on", addr, "...")
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("Gateway server error: %v", err)
+	}
 	close(cleanupChan)
 }
 
@@ -165,22 +191,14 @@ func setupRateLimiter(cleanupChan chan struct{}) {
 	}()
 }
 
-func (gw *Gateway) handleWebRoot(w http.ResponseWriter, r *http.Request) {
-	bp := gw.BasePath
-	if len(bp) > 0 && len(r.URL.Path) > len(bp) && r.URL.Path[0:len(bp)] == bp {
-		r.URL.Path = "/static" + r.URL.Path[len(bp):]
-	} else {
-		r.URL.Path = "/static" + r.URL.Path // This is a hack to get the embedded path
-	}
-	http.FileServer(http.FS(webStaticFS)).ServeHTTP(w, r)
-}
-
 // Session credit to https://www.sohamkamani.com/blog/2018/03/25/golang-session-authentication/
 func Session(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		getSession(w, r)
 	} else if r.Method == http.MethodPost {
 		newSession(w, r)
+	} else {
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
@@ -204,16 +222,33 @@ func getSession(w http.ResponseWriter, r *http.Request) {
 			Match:       currentMatchFromMatch(player.GetMatch()),
 		}
 	}
+	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(currentMatchResponse); err != nil {
 		log.Println(err)
 		w.WriteHeader(http.StatusInternalServerError)
 	}
 }
 
+func isValidUsername(u string) bool {
+	if u == "" || len(u) > maxUsernameLen {
+		return false
+	}
+	if strings.TrimSpace(u) == "" {
+		return false
+	}
+	for _, r := range u {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func newSession(w http.ResponseWriter, r *http.Request) {
 	tracer := opentracing.GlobalTracer()
 	SessionSpan := tracer.StartSpan("POSTSession")
 	defer SessionSpan.Finish()
+	r.Body = http.MaxBytesReader(w, r.Body, maxSessionBodyBytes)
 	var creds Credentials
 	err := json.NewDecoder(r.Body).Decode(&creds)
 	if err != nil {
@@ -223,7 +258,12 @@ func newSession(w http.ResponseWriter, r *http.Request) {
 	} else if creds.Username == "" {
 		log.Println("Missing username")
 		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte("Missing username"))
+		_, _ = w.Write([]byte("Missing username"))
+		return
+	} else if !isValidUsername(creds.Username) {
+		log.Println("Invalid username")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("Invalid username"))
 		return
 	}
 	newTokenSpan := tracer.StartSpan(
@@ -244,7 +284,6 @@ func newSession(w http.ResponseWriter, r *http.Request) {
 	)
 	player := matchserver.NewPlayer(creds.Username)
 	newPlayerSpan.Finish()
-	log.Println("Adding to sessionCache,", creds.Username)
 	err = sessionCache.Put(sessionTokenStr, player)
 	if err != nil {
 		log.Println("Failed to store session token in sessionCache")
@@ -252,9 +291,13 @@ func newSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:    "session_token",
-		Value:   sessionTokenStr,
-		Expires: time.Now().Add(1800 * time.Second),
+		Name:     "session_token",
+		Value:    sessionTokenStr,
+		Path:     "/",
+		Expires:  time.Now().Add(1800 * time.Second),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 	})
 }
 
@@ -266,9 +309,8 @@ func GetSession(w http.ResponseWriter, r *http.Request) *matchserver.Player {
 	c, err := r.Cookie("session_token")
 	if err != nil {
 		if err == http.ErrNoCookie {
-			log.Println("session_token is not set")
 			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte("Missing session_token"))
+			_, _ = w.Write([]byte("Missing session_token"))
 			return nil
 		}
 		log.Println("ERROR", err)
@@ -282,12 +324,7 @@ func GetSession(w http.ResponseWriter, r *http.Request) *matchserver.Player {
 	)
 	player, err := sessionCache.Get(sessionToken)
 	getTokenSpan.Finish()
-	if err != nil {
-		log.Println("ERROR token is invalid")
-		w.WriteHeader(http.StatusUnauthorized)
-		return nil
-	} else if player == nil {
-		log.Println("No player found for token ", sessionToken)
+	if err != nil || player == nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return nil
 	}
@@ -379,27 +416,28 @@ func rateLimiterMiddleware(handler http.Handler) http.HandlerFunc {
 		case <-time.After(maxTimeToWaitForRateLimiter):
 			// TODO once we add per-session rate limiting we should consider a
 			// different status code for this global rate limiting.
-			w.WriteHeader(429)
+			w.WriteHeader(http.StatusTooManyRequests)
 		}
 	}
 }
 
 // prometheusMiddleware handles the request by passing it to the real
 // handler and creating time series with the request details
-func prometheusMiddleware(handler http.Handler) http.HandlerFunc {
+func prometheusMiddleware(routeLabel string, handler http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		sw := statusWriter{ResponseWriter: w}
+		sw := statusWriter{ResponseWriter: w, status: http.StatusOK}
 		handler.ServeHTTP(&sw, r)
 		duration := time.Since(start)
 		gatewayResponseMetric.WithLabelValues(
-			r.URL.Path, r.Method, fmt.Sprintf("%d", sw.status)).Inc()
-		gatewayResponseDurationMetric.WithLabelValues(r.URL.Path, r.Method,
+			routeLabel, r.Method, fmt.Sprintf("%d", sw.status)).Inc()
+		gatewayResponseDurationMetric.WithLabelValues(routeLabel, r.Method,
 			fmt.Sprintf("%d", sw.status)).Observe(duration.Seconds())
 	}
 }
 
 // SetQuiet logging
 func SetQuiet() {
-	log.SetOutput(ioutil.Discard)
+	log.SetOutput(io.Discard)
 }
+

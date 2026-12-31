@@ -3,15 +3,18 @@ package httpserver
 import (
 	"context"
 	"encoding/json"
-	"io/ioutil"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/ekotlikoff/gochess/internal/model"
 	matchserver "github.com/ekotlikoff/gochess/internal/server/backend/match"
 	gateway "github.com/ekotlikoff/gochess/internal/server/frontend"
 )
+
+const maxHTTPBackendBodyBytes = 4096
 
 // HTTPBackend handles http requests
 type HTTPBackend struct {
@@ -30,13 +33,23 @@ func (backend *HTTPBackend) Serve() {
 	mux.Handle(bp+"/http/match", makeSearchForMatchHandler(backend.MatchServer))
 	mux.Handle(bp+"/http/sync", makeSyncHandler())
 	mux.Handle(bp+"/http/async", makeAsyncHandler())
-	log.Println("HTTP server listening on port", backend.Port, "...")
-	http.ListenAndServe(":"+strconv.Itoa(backend.Port), mux)
+	addr := "127.0.0.1:" + strconv.Itoa(backend.Port)
+	log.Println("HTTP server listening on", addr, "...")
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("HTTP backend server error: %v", err)
+	}
 }
 
 // SetQuiet logging
 func SetQuiet() {
-	log.SetOutput(ioutil.Discard)
+	log.SetOutput(io.Discard)
 }
 
 func makeSearchForMatchHandler(
@@ -71,15 +84,17 @@ func makeSyncHandler() http.Handler {
 			return
 		}
 		switch r.Method {
-		case "GET":
+		case http.MethodGet:
 			pieceMove := player.GetSyncUpdate()
 			if pieceMove != nil {
-				json.NewEncoder(w).Encode(*pieceMove)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(*pieceMove)
 				return
 			}
 			// Return HTTP 204 if no update.
 			w.WriteHeader(http.StatusNoContent)
-		case "POST":
+		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBackendBodyBytes)
 			var moveRequest model.MoveRequest
 			err := json.NewDecoder(r.Body).Decode(&moveRequest)
 			if err != nil {
@@ -104,7 +119,7 @@ func makeAsyncHandler() http.Handler {
 			return
 		}
 		switch r.Method {
-		case "GET":
+		case http.MethodGet:
 			asyncUpdate := player.GetAsyncUpdate()
 			if asyncUpdate == nil {
 				// Return HTTP 204 if no update.
@@ -120,7 +135,8 @@ func makeAsyncHandler() http.Handler {
 				player.WaitForMatchOver()
 				player.Reset()
 			}
-		case "POST":
+		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBackendBodyBytes)
 			var requestAsync matchserver.RequestAsync
 			err := json.NewDecoder(r.Body).Decode(&requestAsync)
 			if err != nil {
@@ -133,3 +149,4 @@ func makeAsyncHandler() http.Handler {
 	}
 	return http.HandlerFunc(handler)
 }
+
